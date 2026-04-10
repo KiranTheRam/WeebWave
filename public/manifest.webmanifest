@@ -1,0 +1,23 @@
+{
+  "name": "WeebWave",
+  "short_name": "WeebWave",
+  "description": "Identify songs, detect anime themes, and reveal whether the track was an opening, ending, or another anime insert.",
+  "theme_color": "#ff5e7e",
+  "background_color": "#140f26",
+  "display": "standalone",
+  "start_url": "/",
+  "scope": "/",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
