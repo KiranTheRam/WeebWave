@@ -1,29 +1,17 @@
 import {
   startTransition,
-  type ChangeEvent,
   useEffect,
   useRef,
   useState,
 } from 'react'
 import './App.css'
-import {
-  type DetectionHistoryEntry,
-  type DetectionResponse,
-  type DetectionSource,
-} from './types'
+import { type DetectionHistoryEntry, type DetectionResponse } from './types'
 
 const HISTORY_STORAGE_KEY = 'weebwave-history'
 const MAX_HISTORY_ITEMS = 8
 const RECORDING_DURATION_MS = 8_000
+const RECORDING_DURATION_SECONDS = RECORDING_DURATION_MS / 1_000
 const DEFAULT_WAV_SAMPLE_RATE = 44_100
-
-interface BeforeInstallPromptEvent extends Event {
-  prompt: () => Promise<void>
-  userChoice: Promise<{
-    outcome: 'accepted' | 'dismissed'
-    platform: string
-  }>
-}
 
 function App() {
   const [status, setStatus] = useState<
@@ -32,17 +20,11 @@ function App() {
   const [result, setResult] = useState<DetectionResponse | null>(null)
   const [history, setHistory] = useState<DetectionHistoryEntry[]>([])
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
-  const [installPrompt, setInstallPrompt] =
-    useState<BeforeInstallPromptEvent | null>(null)
-  const [installState, setInstallState] = useState<'ready' | 'installed' | 'none'>(
-    'none',
-  )
   const [recordingCountdown, setRecordingCountdown] = useState(
-    RECORDING_DURATION_MS / 1_000,
+    RECORDING_DURATION_SECONDS,
   )
-  const [isSubmittingUpload, setIsSubmittingUpload] = useState(false)
 
-  const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const statusRef = useRef(status)
   const mediaStreamRef = useRef<MediaStream | null>(null)
   const audioContextRef = useRef<AudioContext | null>(null)
   const sourceNodeRef = useRef<MediaStreamAudioSourceNode | null>(null)
@@ -70,74 +52,21 @@ function App() {
   }, [])
 
   useEffect(() => {
-    const handleBeforeInstallPrompt = (event: Event) => {
-      event.preventDefault()
-      setInstallPrompt(event as BeforeInstallPromptEvent)
-      setInstallState('ready')
-    }
-
-    const handleInstalled = () => {
-      setInstallPrompt(null)
-      setInstallState('installed')
-    }
-
-    window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt)
-    window.addEventListener('appinstalled', handleInstalled)
-
-    return () => {
-      window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt)
-      window.removeEventListener('appinstalled', handleInstalled)
-    }
-  }, [])
-
-  useEffect(() => {
     return () => {
       cleanupRecorder()
     }
   }, [])
 
+  useEffect(() => {
+    statusRef.current = status
+  }, [status])
+
   const featuredMatch = result?.anime.matches[0] ?? null
   const latestHistory = history.slice(0, 4)
   const microphoneCapability = getMicrophoneCapability()
 
-  async function handleInstall() {
-    if (!installPrompt) {
-      return
-    }
-
-    await installPrompt.prompt()
-    const choice = await installPrompt.userChoice
-
-    if (choice.outcome === 'accepted') {
-      setInstallState('installed')
-    }
-
-    setInstallPrompt(null)
-  }
-
-  function openUploadPicker() {
-    fileInputRef.current?.click()
-  }
-
-  async function handleFileSelected(event: ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0]
-    event.target.value = ''
-
-    if (!file) {
-      return
-    }
-
-    setIsSubmittingUpload(true)
-
-    try {
-      await analyzeClip(file, 'upload', file.type || 'audio/webm')
-    } finally {
-      setIsSubmittingUpload(false)
-    }
-  }
-
   async function handleStartListening() {
-    if (status === 'recording' || status === 'analyzing') {
+    if (statusRef.current === 'recording' || statusRef.current === 'analyzing') {
       return
     }
 
@@ -151,7 +80,7 @@ function App() {
       cleanupRecorder()
       setStatus('recording')
       setErrorMessage(null)
-      setRecordingCountdown(RECORDING_DURATION_MS / 1_000)
+      setRecordingCountdown(RECORDING_DURATION_SECONDS)
 
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -171,7 +100,7 @@ function App() {
 
       if (!AudioContextClass) {
         throw new Error(
-          'This browser cannot build an audio clip for recognition. Use Upload a sample instead.',
+          'This browser cannot build an audio clip for recognition.',
         )
       }
 
@@ -209,7 +138,7 @@ function App() {
   }
 
   async function stopRecording() {
-    if (status !== 'recording' || isStoppingRef.current) {
+    if (statusRef.current !== 'recording' || isStoppingRef.current) {
       return
     }
 
@@ -242,7 +171,7 @@ function App() {
     })
 
     try {
-      await analyzeClip(file, 'microphone', 'audio/wav', durationMs)
+      await analyzeClip(file, 'audio/wav', durationMs)
     } finally {
       isStoppingRef.current = false
     }
@@ -250,7 +179,6 @@ function App() {
 
   async function analyzeClip(
     file: File,
-    source: DetectionSource,
     mimeType: string,
     durationMs = RECORDING_DURATION_MS,
   ) {
@@ -260,7 +188,7 @@ function App() {
     try {
       const formData = new FormData()
       formData.append('clip', file)
-      formData.append('source', source)
+      formData.append('source', 'microphone')
       formData.append('clipDurationMs', String(durationMs))
       formData.append('mimeType', mimeType)
 
@@ -281,21 +209,7 @@ function App() {
         setResult(payload as DetectionResponse)
         setStatus('success')
         setHistory((currentHistory) => {
-          const nextEntry: DetectionHistoryEntry = {
-            ...(payload as DetectionResponse),
-            id: `${Date.now()}-${crypto.randomUUID()}`,
-          }
-          const nextHistory = [nextEntry, ...currentHistory].slice(
-            0,
-            MAX_HISTORY_ITEMS,
-          )
-
-          window.localStorage.setItem(
-            HISTORY_STORAGE_KEY,
-            JSON.stringify(nextHistory),
-          )
-
-          return nextHistory
+          return saveDetectionHistory(currentHistory, payload as DetectionResponse)
         })
       })
     } catch (error) {
@@ -352,7 +266,7 @@ function App() {
     setStatus('idle')
     setErrorMessage(null)
     setResult(null)
-    setRecordingCountdown(RECORDING_DURATION_MS / 1_000)
+    setRecordingCountdown(RECORDING_DURATION_SECONDS)
   }
 
   return (
@@ -362,8 +276,7 @@ function App() {
 
       <section className="hero-panel reveal-panel">
         <div className="hero-copy">
-          <p className="eyebrow">Anime signal scanner</p>
-          <h1>WeebWave</h1>
+          <h1>Anime Signal Scanner</h1>
           <p className="lead">
             Hold your phone near the music. The app identifies the track, checks
             whether it belongs to an anime, and tells you if it was used as an
@@ -391,15 +304,6 @@ function App() {
                   : 'Listen now'}
             </button>
 
-            <button
-              className="secondary-action"
-              type="button"
-              onClick={openUploadPicker}
-              disabled={status === 'recording' || status === 'analyzing'}
-            >
-              {isSubmittingUpload ? 'Uploading clip' : 'Upload a sample'}
-            </button>
-
             {status === 'recording' ? (
               <button className="ghost-action" type="button" onClick={stopRecording}>
                 Stop early
@@ -410,14 +314,6 @@ function App() {
               </button>
             )}
           </div>
-
-          <input
-            ref={fileInputRef}
-            className="sr-only"
-            type="file"
-            accept="audio/*,video/*"
-            onChange={handleFileSelected}
-          />
 
           <div className="status-strip">
             <div className="status-label">Now playing scanner</div>
@@ -430,29 +326,12 @@ function App() {
             </div>
           </div>
         </div>
-
-        <div className="hero-art" aria-hidden="true">
-          <div className="hero-disc">
-            <span />
-            <span />
-            <span />
-          </div>
-          <div className="hero-wave">
-            <i />
-            <i />
-            <i />
-            <i />
-            <i />
-          </div>
-          <div className="hero-tag">OP / ED / INSERT</div>
-        </div>
       </section>
 
       <section className="grid">
         <article className="result-panel reveal-panel">
           <div className="panel-header">
-            <p className="panel-kicker">Recognition result</p>
-            <h2>Track intel</h2>
+            <h2>Recognition Result</h2>
           </div>
 
           {result ? (
@@ -534,8 +413,8 @@ function App() {
             <div className="empty-panel">
               <p className="empty-title">No scan yet</p>
               <p>
-                Start a live listen or upload a short clip. A 6 to 12 second sample
-                with clear music usually works best.
+                Start a live listen. An 8 second recording with clear music usually
+                works best.
               </p>
             </div>
           )}
@@ -545,91 +424,55 @@ function App() {
 
         <article className="insight-panel reveal-panel">
           <div className="panel-header">
-            <p className="panel-kicker">Anime verdict</p>
-            <h2>Theme breakdown</h2>
+            <h2>Anime Verdict</h2>
           </div>
 
-          {result?.anime.isAnimeSong ? (
-            <div className="match-list">
-              {result.anime.matches.map((match) => (
-                <article className="match-card" key={`${match.slug}-${match.animeTitle}`}>
-                  <div className="match-heading">
-                    <span className="usage-pill">{match.usageLabel}</span>
-                    <span className="confidence-pill">
-                      {Math.round(match.matchScore * 100)}%
-                    </span>
-                  </div>
-                  <h3>{match.animeTitle}</h3>
-                  <p>
-                    {match.themeSequence
-                      ? `${match.usageLabel} ${match.themeSequence}`
-                      : match.usageLabel}
-                  </p>
-                  <p className="synopsis">
-                    {match.animeSynopsis || 'No synopsis available from the theme database.'}
-                  </p>
-                </article>
-              ))}
-            </div>
-          ) : (
-            <div className="empty-panel alt">
-              <p className="empty-title">Waiting for an anime hit</p>
-              <p>
-                When the song belongs to an anime, this panel shows the series and how
-                the song was used.
-              </p>
-              <div className="legend">
-                <span>Opening</span>
-                <span>Ending</span>
-                <span>Insert song</span>
-                <span>Other theme use</span>
+          <div className="insight-body">
+            {result?.anime.isAnimeSong ? (
+              <div className="match-list">
+                {result.anime.matches.map((match) => (
+                  <article className="match-card" key={`${match.slug}-${match.animeTitle}`}>
+                    <div className="match-heading">
+                      <span className="usage-pill">{match.usageLabel}</span>
+                      <span className="confidence-pill">
+                        {Math.round(match.matchScore * 100)}%
+                      </span>
+                    </div>
+                    <h3>{match.animeTitle}</h3>
+                    <p>
+                      {match.themeSequence
+                        ? `${match.usageLabel} ${match.themeSequence}`
+                        : match.usageLabel}
+                    </p>
+                    <p className="synopsis">
+                      {match.animeSynopsis || 'No synopsis available from the theme database.'}
+                    </p>
+                  </article>
+                ))}
               </div>
-            </div>
-          )}
+            ) : (
+              <div className="empty-panel alt">
+                <p className="empty-title">Waiting for an anime hit</p>
+                <p>
+                  When the song belongs to an anime, this panel shows the series and how
+                  the song was used.
+                </p>
+                <div className="legend">
+                  <span>Opening</span>
+                  <span>Ending</span>
+                  <span>Insert song</span>
+                  <span>Other theme use</span>
+                </div>
+              </div>
+            )}
+          </div>
         </article>
       </section>
 
       <section className="info-grid">
         <article className="info-card reveal-panel">
           <div className="panel-header compact">
-            <p className="panel-kicker">Install</p>
-            <h2>PWA ready</h2>
-          </div>
-          <p>
-            Install WeebWave on your phone to launch it like an app and keep the scan
-            flow one tap away.
-          </p>
-          <button
-            className="secondary-action full-width"
-            type="button"
-            onClick={handleInstall}
-            disabled={installState !== 'ready'}
-          >
-            {installState === 'ready'
-              ? 'Install WeebWave'
-              : installState === 'installed'
-                ? 'Already installed'
-                : 'Use browser install menu'}
-          </button>
-        </article>
-
-        <article className="info-card reveal-panel">
-          <div className="panel-header compact">
-            <p className="panel-kicker">Capture notes</p>
-            <h2>Mic-first reality</h2>
-          </div>
-          <p>
-            Phone PWAs can capture microphone audio, not protected system audio from
-            other apps. The live microphone button also requires HTTPS or
-            `localhost`. For best results, point the phone at a speaker or upload a
-            clip you already recorded.
-          </p>
-        </article>
-
-        <article className="info-card reveal-panel">
-          <div className="panel-header compact">
-            <p className="panel-kicker">Recent scans</p>
-            <h2>Last detections</h2>
+            <h2>Recent Scans</h2>
           </div>
           {latestHistory.length > 0 ? (
             <ul className="history-list">
@@ -667,6 +510,21 @@ function formatReleaseDate(releaseDate?: string | null) {
   }).format(parsedDate)
 }
 
+function saveDetectionHistory(
+  currentHistory: DetectionHistoryEntry[],
+  detection: DetectionResponse,
+) {
+  const nextEntry: DetectionHistoryEntry = {
+    ...detection,
+    id: `${Date.now()}-${crypto.randomUUID()}`,
+  }
+  const nextHistory = [nextEntry, ...currentHistory].slice(0, MAX_HISTORY_ITEMS)
+
+  window.localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(nextHistory))
+
+  return nextHistory
+}
+
 function readableError(error: unknown) {
   if (error instanceof Error) {
     return error.message
@@ -696,7 +554,7 @@ function getMicrophoneCapability() {
     return {
       available: false,
       message:
-        'This browser hides microphone access on plain HTTP. Open WeebWave over HTTPS, or use Upload a sample instead.',
+        'This browser hides microphone access on plain HTTP. Open WeebWave over HTTPS or localhost.',
     }
   }
 
@@ -704,7 +562,7 @@ function getMicrophoneCapability() {
     return {
       available: false,
       message:
-        'This browser does not expose microphone capture here. Use Safari or Chrome on a secure origin, or upload a sample instead.',
+        'This browser does not expose microphone capture here. Use Safari or Chrome on a secure origin.',
     }
   }
 
@@ -712,7 +570,7 @@ function getMicrophoneCapability() {
     return {
       available: false,
       message:
-        'This browser cannot record audio clips for scanning. Use Upload a sample instead.',
+        'This browser cannot record audio clips for scanning.',
     }
   }
 

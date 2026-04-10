@@ -14,6 +14,20 @@ const upload = multer({
 
 const PORT = Number(process.env.PORT || 8787)
 const AUDD_API_TOKEN = process.env.AUDD_API_TOKEN
+const ANIMETHEMES_BASE_URL = 'https://api.animethemes.moe'
+const DIRECT_MATCH_SCORE_THRESHOLD = 0.72
+const HIGH_TITLE_SCORE_THRESHOLD = 0.88
+const ARTIST_FALLBACK_SCORE_THRESHOLD = 0.95
+const ARTIST_FALLBACK_TITLE_FLOOR = 0.55
+const TITLE_WEIGHT = 0.75
+const ARTIST_WEIGHT = 0.25
+const ANIMETHEMES_HEADERS = {
+  Accept: 'application/json,text/plain,*/*',
+  'Accept-Language': 'en-US,en;q=0.9',
+  Referer: 'https://animethemes.moe/',
+  'User-Agent':
+    'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36',
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const distDirectory = path.resolve(__dirname, '../dist')
@@ -129,11 +143,27 @@ async function identifyTrack(file: Express.Multer.File) {
 }
 
 async function resolveAnimeTheme(title: string, artist: string) {
-  const songCandidates = await getAnimeThemeCandidates(title)
+  const songCandidates = await getAnimeThemeCandidates(title, artist)
 
   const rankedMatches = songCandidates
-    .map((song) => rankAnimeThemeSong(song, title, artist))
-    .filter((song) => song.totalScore >= 0.72 || song.titleScore >= 0.88)
+    .map((songCandidate) =>
+      rankAnimeThemeSong(
+        songCandidate.song,
+        title,
+        artist,
+        songCandidate.matchedBySearch,
+        songCandidate.matchedByArtist,
+      ),
+    )
+    .filter(
+      (song) =>
+        song.totalScore >= DIRECT_MATCH_SCORE_THRESHOLD ||
+        song.titleScore >= HIGH_TITLE_SCORE_THRESHOLD ||
+        (
+          song.artistScore >= ARTIST_FALLBACK_SCORE_THRESHOLD &&
+          song.titleScore >= ARTIST_FALLBACK_TITLE_FLOOR
+        ),
+    )
     .sort((left, right) => right.totalScore - left.totalScore)
     .slice(0, 5)
 
@@ -157,43 +187,158 @@ async function resolveAnimeTheme(title: string, artist: string) {
   }
 }
 
-async function getAnimeThemeCandidates(title: string) {
+async function getAnimeThemeCandidates(title: string, artist: string) {
   const titleVariants = buildTitleVariants(title)
+  const candidates = new Map<number, RankedAnimeThemeCandidate>()
 
   for (const variant of titleVariants) {
-    const params = new URLSearchParams({
-      include: 'artists,animethemes.anime',
-      'page[size]': '6',
+    const songQueryMatches = await fetchAnimeThemeSongsByQuery(variant)
+    songQueryMatches.forEach((song) => {
+      addAnimeThemeCandidate(candidates, song)
     })
-    params.set('filter[title]', variant)
 
-    const response = await fetch(`https://api.animethemes.moe/song?${params}`)
+    const searchMatches = await fetchAnimeThemeSongsBySearch(variant)
+    searchMatches.forEach((song) => {
+      addAnimeThemeCandidate(candidates, song, { matchedBySearch: true })
+    })
+  }
 
-    if (!response.ok) {
-      continue
-    }
+  if (candidates.size === 0 && artist.trim().length >= 2) {
+    const artistMatches = await fetchAnimeThemeSongsByArtist(artist)
 
-    const payload = (await response.json()) as AnimeThemesSongResponse
-
-    if (payload.songs.length > 0) {
-      return payload.songs
+    for (const song of artistMatches) {
+      candidates.set(song.id, {
+        song,
+        matchedBySearch: false,
+        matchedByArtist: true,
+      })
     }
   }
 
-  return []
+  return Array.from(candidates.values())
+}
+
+async function fetchAnimeThemeSongsByQuery(query: string) {
+  const payload = await fetchAnimeThemesJson<AnimeThemesSongResponse>('/song', {
+    include: 'artists,animethemes.anime',
+    'page[size]': '10',
+    q: query,
+  })
+
+  if (!payload) {
+    return []
+  }
+
+  return payload.songs
+}
+
+async function fetchAnimeThemeSongsBySearch(query: string) {
+  const payload = await fetchAnimeThemesJson<AnimeThemesSearchResponse>('/search', {
+    q: query,
+  })
+
+  if (!payload) {
+    return []
+  }
+
+  const matchingSongIds = payload.search.songs.slice(0, 5).map((song) => song.id)
+  const songs = await Promise.all(
+    matchingSongIds.map((songId) => fetchAnimeThemeSongById(songId)),
+  )
+
+  return songs.filter((song): song is AnimeThemeSong => song !== null)
+}
+
+async function fetchAnimeThemeSongById(songId: number) {
+  const payload = await fetchAnimeThemesJson<AnimeThemeSongByIdResponse>(`/song/${songId}`, {
+    include: 'artists,animethemes.anime',
+  })
+
+  if (!payload) {
+    return null
+  }
+
+  return payload.song
+}
+
+async function fetchAnimeThemeSongsByArtist(artist: string) {
+  const payload = await fetchAnimeThemesJson<AnimeThemesArtistResponse>('/artist', {
+    include: 'songs.animethemes.anime',
+    'page[size]': '3',
+    q: artist,
+  })
+
+  if (!payload) {
+    return []
+  }
+
+  const songIds = new Set<number>()
+
+  for (const matchedArtist of payload.artists) {
+    for (const song of matchedArtist.songs ?? []) {
+      songIds.add(song.id)
+    }
+  }
+
+  const songs = await Promise.all(
+    Array.from(songIds).map((songId) => fetchAnimeThemeSongById(songId)),
+  )
+
+  return songs.filter((song): song is AnimeThemeSong => song !== null)
+}
+
+async function fetchAnimeThemesJson<T>(
+  pathname: string,
+  query: Record<string, string>,
+) {
+  const params = new URLSearchParams(query)
+  const response = await fetch(`${ANIMETHEMES_BASE_URL}${pathname}?${params}`, {
+    headers: ANIMETHEMES_HEADERS,
+  })
+
+  if (!response.ok) {
+    return null
+  }
+
+  return (await response.json()) as T
+}
+
+function addAnimeThemeCandidate(
+  candidates: Map<number, RankedAnimeThemeCandidate>,
+  song: AnimeThemeSong,
+  nextFlags: Partial<Pick<RankedAnimeThemeCandidate, 'matchedBySearch' | 'matchedByArtist'>> = {},
+) {
+  const existingCandidate = candidates.get(song.id)
+  candidates.set(song.id, {
+    song,
+    matchedBySearch:
+      nextFlags.matchedBySearch ?? existingCandidate?.matchedBySearch ?? false,
+    matchedByArtist:
+      nextFlags.matchedByArtist ?? existingCandidate?.matchedByArtist ?? false,
+  })
 }
 
 function buildTitleVariants(title: string) {
   const trimmed = title.trim()
   const withoutFeat = trimmed.replace(/\s+\((feat|ft)\..*?\)$/i, '')
-  const withoutTrailingBrackets = withoutFeat.replace(/\s+\(.*?\)\s*$/g, '')
-  const withoutSlashSuffix = withoutTrailingBrackets.replace(/\s+[-/:].*$/, '')
+  const withoutFromSuffix = withoutFeat.replace(/\s+-\s+from\b.*$/i, '')
+  const withoutTrailingBrackets = withoutFromSuffix.replace(/\s+\(.*?\)\s*$/g, '')
+  const withoutVersionSuffix = withoutFromSuffix.replace(
+    /\s+[-:]\s*(tv size|anime ver|anime size|version|ver)\b.*$/i,
+    '',
+  )
+  const withoutSlashSuffix = withoutVersionSuffix.replace(/\s+[-/:].*$/, '')
 
   return Array.from(
     new Set(
-      [trimmed, withoutFeat, withoutTrailingBrackets, withoutSlashSuffix].filter(
-        (value) => value.length >= 2,
-      ),
+      [
+        trimmed,
+        withoutFeat,
+        withoutFromSuffix,
+        withoutTrailingBrackets,
+        withoutSlashSuffix,
+        withoutVersionSuffix,
+      ].filter((value) => value.length >= 2),
     ),
   )
 }
@@ -202,13 +347,20 @@ function rankAnimeThemeSong(
   song: AnimeThemeSong,
   detectedTitle: string,
   detectedArtist: string,
+  matchedBySearch = false,
+  matchedByArtist = false,
 ) {
-  const titleScore = fuzzyScore(song.title, detectedTitle)
-  const artistScore = Math.max(
-    ...song.artists.map((candidate) => fuzzyScore(candidate.name, detectedArtist)),
-    song.artists.length === 0 ? 0.35 : 0,
+  const songArtists = song.artists ?? []
+  const titleScore = Math.max(
+    fuzzyScore(song.title, detectedTitle),
+    matchedBySearch ? 0.95 : 0,
+    matchedByArtist ? ARTIST_FALLBACK_TITLE_FLOOR : 0,
   )
-  const totalScore = titleScore * 0.75 + artistScore * 0.25
+  const artistScore = Math.max(
+    ...songArtists.map((candidate) => fuzzyScore(candidate.name, detectedArtist)),
+    songArtists.length === 0 ? 0.35 : 0,
+  )
+  const totalScore = titleScore * TITLE_WEIGHT + artistScore * ARTIST_WEIGHT
 
   return {
     song,
@@ -361,7 +513,27 @@ interface AnimeThemesSongResponse {
   songs: AnimeThemeSong[]
 }
 
+interface AnimeThemeSongByIdResponse {
+  song: AnimeThemeSong
+}
+
+interface AnimeThemesSearchResponse {
+  search: {
+    songs: Array<{
+      id: number
+      title: string
+    }>
+  }
+}
+
+interface AnimeThemesArtistResponse {
+  artists: Array<{
+    songs?: AnimeThemeSong[]
+  }>
+}
+
 interface AnimeThemeSong {
+  id: number
   title: string
   artists: Array<{
     name: string
@@ -376,4 +548,10 @@ interface AnimeThemeSong {
       year: number | null
     }
   }>
+}
+
+interface RankedAnimeThemeCandidate {
+  song: AnimeThemeSong
+  matchedBySearch: boolean
+  matchedByArtist?: boolean
 }
